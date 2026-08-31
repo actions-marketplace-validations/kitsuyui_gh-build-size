@@ -7,6 +7,7 @@ import { countFailingViolations, evaluateTargets } from './evaluate'
 import {
   createGitRevisionReader,
   currentHeadReference,
+  isAncestorCommit,
   listChangedFiles,
   resolvePullRequestBaseReference,
   touchedFilesForTarget,
@@ -15,11 +16,12 @@ import {
   fetchPublishedSummary,
   publishAssets,
   updatePullRequestComment,
-  writeOutputFiles,
 } from './github'
 import { measureRevisionTargets, measureWorkspaceTargets } from './measure'
+import { writeOutputFiles } from './output'
+import { PUBLISHED_SCHEMA_VERSION } from './schema'
 
-import type { FilesSnapshot, SummaryStatus } from './types'
+import type { Compression, FilesSnapshot, SummaryStatus } from './types'
 
 async function resolveDefaultBranch(configDefault?: string): Promise<string> {
   return (
@@ -51,7 +53,7 @@ function buildSummary(
   targets: SummaryStatus['targets'],
 ): SummaryStatus {
   return {
-    generated_at: new Date().toISOString(),
+    schema_version: PUBLISHED_SCHEMA_VERSION,
     repository: github.context.payload.repository?.full_name ?? '',
     default_branch: defaultBranch,
     publish_branch: publishBranch,
@@ -64,6 +66,19 @@ function buildSummary(
   }
 }
 
+const ALL_COMPRESSIONS: Compression[] = ['raw', 'gzip', 'brotli']
+
+function mergeFileSizes(
+  existing: Record<Compression, number>,
+  incoming: Record<Compression, number>,
+): Record<Compression, number> {
+  const merged = {} as Record<Compression, number>
+  for (const c of ALL_COMPRESSIONS) {
+    merged[c] = existing[c] !== 0 ? existing[c] : incoming[c]
+  }
+  return merged
+}
+
 function buildFilesSnapshot(
   defaultBranch: string,
   publishBranch: string | null,
@@ -74,12 +89,20 @@ function buildFilesSnapshot(
 
   for (const snapshot of snapshots) {
     for (const file of snapshot.files) {
-      files.set(file.path, file)
+      const existing = files.get(file.path)
+      if (existing && existing.sizes !== null && file.sizes !== null) {
+        files.set(file.path, {
+          ...file,
+          sizes: mergeFileSizes(existing.sizes, file.sizes),
+        })
+      } else {
+        files.set(file.path, file)
+      }
     }
   }
 
   return {
-    generated_at: new Date().toISOString(),
+    schema_version: PUBLISHED_SCHEMA_VERSION,
     repository: github.context.payload.repository?.full_name ?? '',
     default_branch: defaultBranch,
     publish_branch: publishBranch,
@@ -108,7 +131,10 @@ async function run(): Promise<void> {
   let publishedTargetIds: Set<string> | null = null
 
   if (github.context.eventName === 'pull_request') {
-    baseReference = await resolvePullRequestBaseReference(defaultBranch)
+    baseReference = await resolvePullRequestBaseReference(
+      defaultBranch,
+      github.context.payload.pull_request?.base?.sha,
+    )
     changedFiles = await listChangedFiles(baseReference)
     baseSnapshots = await measureRevisionTargets(
       baseReference,
@@ -142,25 +168,29 @@ async function run(): Promise<void> {
         config.publish.summary_filename,
       ),
     )
-    baseReference = publishedSummary?.head_reference ?? null
-    baseSnapshots =
-      publishedSummary?.targets.map((target) => ({
-        id: target.id,
-        label: target.label,
-        files: target.files.map((filePath) => ({
-          path: filePath,
-          sizes: {
-            raw: 0,
-            gzip: 0,
-            brotli: 0,
+    const cachedRef = publishedSummary?.head_reference ?? null
+    const ancestorVerified =
+      cachedRef !== null && (await isAncestorCommit(cachedRef))
+    baseReference = ancestorVerified ? cachedRef : null
+    if (ancestorVerified) {
+      baseSnapshots =
+        publishedSummary?.targets.map((target) => ({
+          id: target.id,
+          label: target.label,
+          files: target.files.map((filePath) => ({
+            path: filePath,
+            sizes: null,
+          })),
+          totals: {
+            raw: target.sizes.raw.current,
+            gzip: target.sizes.gzip.current,
+            brotli: target.sizes.brotli.current,
           },
-        })),
-        totals: {
-          raw: target.sizes.raw.current,
-          gzip: target.sizes.gzip.current,
-          brotli: target.sizes.brotli.current,
-        },
-      })) ?? []
+        })) ?? []
+    }
+    publishedTargetIds = new Set(
+      publishedSummary?.targets.map((target) => target.id) ?? [],
+    )
   }
 
   const touchedFilesByTarget = new Map(

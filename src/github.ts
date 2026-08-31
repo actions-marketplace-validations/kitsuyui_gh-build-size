@@ -1,4 +1,3 @@
-import fs from 'node:fs/promises'
 import path from 'node:path'
 import * as core from '@actions/core'
 import * as github from '@actions/github'
@@ -6,6 +5,7 @@ import * as github from '@actions/github'
 import { renderBadge } from './badge'
 import { buildMarker, decideCommentAction, renderComment } from './comment'
 import { renderReportMarkdown } from './report'
+import { normalizePublishedSummary } from './schema'
 
 import type {
   FilesSnapshot,
@@ -16,6 +16,13 @@ import type {
 } from './types'
 
 type Octokit = ReturnType<typeof github.getOctokit>
+
+const PUBLISH_BRANCH_MAX_ATTEMPTS = 3
+const MANAGED_COMMENT_PAGE_SIZE = 100
+const MANAGED_COMMENT_SEARCH_MAX_PAGES = 10
+type ManagedComment = { id: number; body: string }
+type ManagedCommentAuthor = { id: number; login: string }
+type CommentUser = { id?: number; login?: string } | null | undefined
 
 function isPermissionError(error: unknown): boolean {
   if (
@@ -29,24 +36,92 @@ function isPermissionError(error: unknown): boolean {
   return false
 }
 
-async function findManagedComment(
+function isRefConflictError(error: unknown): boolean {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'status' in error &&
+    typeof error.status === 'number'
+  ) {
+    return [409, 422].includes(error.status)
+  }
+  return false
+}
+
+async function getManagedCommentAuthor(
+  octokit: Octokit,
+): Promise<ManagedCommentAuthor> {
+  const response = await octokit.rest.users.getAuthenticated()
+  return {
+    id: response.data.id,
+    login: response.data.login,
+  }
+}
+
+function isManagedCommentAuthor(
+  user: CommentUser,
+  author: ManagedCommentAuthor,
+): boolean {
+  if (!user) {
+    return false
+  }
+  if (typeof user.id === 'number' && user.id === author.id) {
+    return true
+  }
+  return user.login === author.login
+}
+
+async function findManagedComments(
   octokit: Octokit,
   marker: string,
-): Promise<{ id: number; body: string } | null> {
+  author: ManagedCommentAuthor,
+): Promise<ManagedComment[]> {
   const issueNumber = github.context.payload.pull_request?.number
   if (!issueNumber) {
-    return null
+    return []
   }
-  const comments = await octokit.paginate(octokit.rest.issues.listComments, {
+  const pages = octokit.paginate.iterator(octokit.rest.issues.listComments, {
     ...github.context.repo,
     issue_number: issueNumber,
-    per_page: 100,
+    per_page: MANAGED_COMMENT_PAGE_SIZE,
   })
-  const found = comments.find((comment) => comment.body?.includes(marker))
-  if (!found?.body) {
-    return null
+
+  let searchedPages = 0
+  for await (const page of pages) {
+    searchedPages += 1
+    const comments = page.data.flatMap((comment) => {
+      if (!comment.body?.includes(marker)) {
+        return []
+      }
+      if (!isManagedCommentAuthor(comment.user, author)) {
+        return []
+      }
+      return [{ id: comment.id, body: comment.body }]
+    })
+    if (comments.length > 0) {
+      return comments
+    }
+    if (searchedPages >= MANAGED_COMMENT_SEARCH_MAX_PAGES) {
+      core.warning(
+        `gh-build-size stopped searching pull request comments after ${MANAGED_COMMENT_SEARCH_MAX_PAGES} pages without finding its marker.`,
+      )
+      return []
+    }
   }
-  return { id: found.id, body: found.body }
+
+  return []
+}
+
+async function deleteDuplicateManagedComments(
+  octokit: Octokit,
+  comments: ManagedComment[],
+): Promise<void> {
+  for (const comment of comments.slice(1)) {
+    await octokit.rest.issues.deleteComment({
+      ...github.context.repo,
+      comment_id: comment.id,
+    })
+  }
 }
 
 export async function updatePullRequestComment(
@@ -64,8 +139,22 @@ export async function updatePullRequestComment(
     : null
 
   try {
-    const existing = await findManagedComment(octokit, marker)
-    const action = decideCommentAction(existing, body)
+    const managedCommentAuthor = await getManagedCommentAuthor(octokit)
+    let existingComments = await findManagedComments(
+      octokit,
+      marker,
+      managedCommentAuthor,
+    )
+    let action = decideCommentAction(existingComments[0] ?? null, body)
+    if (action.type === 'create') {
+      existingComments = await findManagedComments(
+        octokit,
+        marker,
+        managedCommentAuthor,
+      )
+      action = decideCommentAction(existingComments[0] ?? null, body)
+    }
+
     if (action.type === 'create') {
       await octokit.rest.issues.createComment({
         ...github.context.repo,
@@ -84,6 +173,7 @@ export async function updatePullRequestComment(
         comment_id: action.commentId,
       })
     }
+    await deleteDuplicateManagedComments(octokit, existingComments)
   } catch (error) {
     if (isPermissionError(error)) {
       core.warning(
@@ -99,6 +189,7 @@ async function fetchPublishedJson<T>(
   octokit: Octokit,
   branch: string,
   filename: string,
+  normalize: (value: unknown) => T | null,
 ): Promise<T | null> {
   try {
     const response = await octokit.rest.repos.getContent({
@@ -112,9 +203,17 @@ async function fetchPublishedJson<T>(
     ) {
       return null
     }
-    return JSON.parse(
+    const parsed = JSON.parse(
       Buffer.from(response.data.content, 'base64').toString('utf8'),
-    ) as T
+    )
+    const normalized = normalize(parsed)
+    if (normalized === null) {
+      core.warning(
+        `gh-build-size ignored published JSON "${filename}" on branch "${branch}" because it does not match a supported schema.`,
+      )
+      return null
+    }
+    return normalized
   } catch (error) {
     if (isPermissionError(error)) {
       return null
@@ -128,7 +227,12 @@ export async function fetchPublishedSummary(
   branch: string,
   summaryFilename: string,
 ): Promise<SummaryStatus | null> {
-  return fetchPublishedJson<SummaryStatus>(octokit, branch, summaryFilename)
+  return fetchPublishedJson<SummaryStatus>(
+    octokit,
+    branch,
+    summaryFilename,
+    normalizePublishedSummary,
+  )
 }
 
 async function ensureBranch(
@@ -165,7 +269,6 @@ export async function publishAssets(
 
   const branch = summary.publish_branch
   try {
-    const branchState = await ensureBranch(octokit, branch)
     const treeEntries = [
       {
         path: path.posix.join(
@@ -224,30 +327,46 @@ export async function publishAssets(
       })
     }
 
-    const tree = await octokit.rest.git.createTree({
-      ...github.context.repo,
-      tree: treeEntries,
-    })
-    const commit = await octokit.rest.git.createCommit({
-      ...github.context.repo,
-      message: 'Update gh-build-size assets',
-      tree: tree.data.sha,
-      parents: branchState.commitSha ? [branchState.commitSha] : [],
-    })
+    for (let attempt = 1; attempt <= PUBLISH_BRANCH_MAX_ATTEMPTS; attempt++) {
+      const branchState = await ensureBranch(octokit, branch)
+      const tree = await octokit.rest.git.createTree({
+        ...github.context.repo,
+        tree: treeEntries,
+      })
+      const commit = await octokit.rest.git.createCommit({
+        ...github.context.repo,
+        message: 'Update gh-build-size assets',
+        tree: tree.data.sha,
+        parents: branchState.commitSha ? [branchState.commitSha] : [],
+      })
 
-    if (branchState.commitSha) {
-      await octokit.rest.git.updateRef({
-        ...github.context.repo,
-        ref: `heads/${branch}`,
-        sha: commit.data.sha,
-        force: true,
-      })
-    } else {
-      await octokit.rest.git.createRef({
-        ...github.context.repo,
-        ref: `refs/heads/${branch}`,
-        sha: commit.data.sha,
-      })
+      try {
+        if (branchState.commitSha) {
+          await octokit.rest.git.updateRef({
+            ...github.context.repo,
+            ref: `heads/${branch}`,
+            sha: commit.data.sha,
+            force: false,
+          })
+        } else {
+          await octokit.rest.git.createRef({
+            ...github.context.repo,
+            ref: `refs/heads/${branch}`,
+            sha: commit.data.sha,
+          })
+        }
+        return
+      } catch (error) {
+        if (
+          !isRefConflictError(error) ||
+          attempt === PUBLISH_BRANCH_MAX_ATTEMPTS
+        ) {
+          throw error
+        }
+        core.warning(
+          `gh-build-size publish branch "${branch}" changed during publish; retrying with the latest branch tip.`,
+        )
+      }
     }
   } catch (error) {
     if (isPermissionError(error)) {
@@ -258,44 +377,4 @@ export async function publishAssets(
     }
     throw error
   }
-}
-
-export async function writeOutputFiles(
-  outputDir: string,
-  summary: SummaryStatus,
-  filesSnapshot: FilesSnapshot,
-  targetStatuses: TargetStatus[],
-  snapshots: TargetSnapshot[],
-  config: NormalizedConfig,
-): Promise<void> {
-  await fs.mkdir(outputDir, { recursive: true })
-  await fs.mkdir(path.join(outputDir, 'badges'), { recursive: true })
-  await fs.mkdir(path.join(outputDir, 'targets'), { recursive: true })
-  const summaryPath = path.join(outputDir, 'summary.json')
-  const filesPath = path.join(outputDir, 'files.json')
-  const reportPath = path.join(outputDir, 'report.md')
-  await fs.writeFile(summaryPath, `${JSON.stringify(summary, null, 2)}\n`)
-  await fs.writeFile(filesPath, `${JSON.stringify(filesSnapshot, null, 2)}\n`)
-  await fs.writeFile(reportPath, renderReportMarkdown(filesSnapshot))
-
-  for (const target of targetStatuses) {
-    const targetConfig = config.targets.find((item) => item.id === target.id)
-    const snapshot = snapshots.find((item) => item.id === target.id)
-    if (!targetConfig || !snapshot) {
-      continue
-    }
-    await fs.writeFile(
-      path.join(outputDir, 'badges', `${target.id}.svg`),
-      renderBadge(target, targetConfig.badge),
-    )
-    await fs.writeFile(
-      path.join(outputDir, 'targets', `${target.id}.json`),
-      `${JSON.stringify(snapshot, null, 2)}\n`,
-    )
-  }
-
-  core.setOutput('summary-path', summaryPath)
-  core.setOutput('files-path', filesPath)
-  core.setOutput('report-path', reportPath)
-  core.setOutput('summary-json', JSON.stringify(summary))
 }

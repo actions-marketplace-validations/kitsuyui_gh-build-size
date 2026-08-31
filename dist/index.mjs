@@ -38188,12 +38188,92 @@ var require_dist = /* @__PURE__ */ __commonJSMin(((exports) => {
 }));
 
 //#endregion
-//#region src/config.ts
+//#region src/limits.ts
+var import_dist = /* @__PURE__ */ __toESM(require_dist(), 1);
+var import_out = /* @__PURE__ */ __toESM(require_out(), 1);
+var import_ajv = /* @__PURE__ */ __toESM(require_ajv(), 1);
 var import_github = /* @__PURE__ */ __toESM(require_github(), 1);
 var import_core = /* @__PURE__ */ __toESM(require_core$2(), 1);
-var import_ajv = /* @__PURE__ */ __toESM(require_ajv(), 1);
-var import_out = /* @__PURE__ */ __toESM(require_out(), 1);
-var import_dist = /* @__PURE__ */ __toESM(require_dist(), 1);
+const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
+function assertFileWithinMaxBytes(filePath, byteLength, maxFileBytes) {
+	if (byteLength > maxFileBytes) throw new Error(`File "${filePath}" is ${byteLength} bytes, which exceeds max_file_bytes (${maxFileBytes}).`);
+}
+
+//#endregion
+//#region src/schema.ts
+const CONFIG_SCHEMA_VERSION = 1;
+const PUBLISHED_SCHEMA_VERSION = 1;
+const compressions$2 = [
+	"raw",
+	"gzip",
+	"brotli"
+];
+const violationKinds = ["limit", "no_increase"];
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isStringArray(value) {
+	return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+function isNullableString(value) {
+	return value === null || typeof value === "string";
+}
+function readPublishedSchemaVersion(value) {
+	if (value.schema_version === void 0) return PUBLISHED_SCHEMA_VERSION;
+	return value.schema_version === PUBLISHED_SCHEMA_VERSION ? PUBLISHED_SCHEMA_VERSION : null;
+}
+function normalizeSizeValueStatus(value) {
+	if (!isRecord(value)) return null;
+	if (typeof value.current !== "number" || value.base !== null && typeof value.base !== "number" || value.delta !== null && typeof value.delta !== "number") return null;
+	return {
+		enabled: typeof value.enabled === "boolean" ? value.enabled : value.current > 0,
+		current: value.current,
+		base: value.base,
+		delta: value.delta
+	};
+}
+function normalizeTargetSizes(value) {
+	if (!isRecord(value)) return null;
+	const sizes = Object.fromEntries(compressions$2.map((compression) => [compression, normalizeSizeValueStatus(value[compression])]));
+	if (compressions$2.some((compression) => sizes[compression] === null)) return null;
+	return sizes;
+}
+function isSizeViolation(value) {
+	if (!isRecord(value)) return false;
+	return compressions$2.includes(value.compression) && violationKinds.includes(value.kind) && typeof value.message === "string" && typeof value.fail === "boolean";
+}
+function normalizeTargetStatus(value) {
+	if (!isRecord(value)) return null;
+	const sizes = normalizeTargetSizes(value.sizes);
+	if (typeof value.id !== "string" || typeof value.label !== "string" || !isStringArray(value.files) || !isStringArray(value.touched_files) || typeof value.baseline_missing !== "boolean" || typeof value.commentable !== "boolean" || sizes === null || !Array.isArray(value.violations) || !value.violations.every(isSizeViolation) || typeof value.badge_path !== "string" || typeof value.target_path !== "string") return null;
+	return {
+		id: value.id,
+		label: value.label,
+		files: value.files,
+		touched_files: value.touched_files,
+		baseline_missing: value.baseline_missing,
+		commentable: value.commentable,
+		sizes,
+		violations: value.violations,
+		badge_path: value.badge_path,
+		target_path: value.target_path
+	};
+}
+function normalizePublishedSummary(value) {
+	if (!isRecord(value)) return null;
+	const schemaVersion = readPublishedSchemaVersion(value);
+	if (schemaVersion === null) return null;
+	const targets = Array.isArray(value.targets) ? value.targets.map(normalizeTargetStatus) : null;
+	if (value.generated_at !== void 0 && typeof value.generated_at !== "string" || typeof value.repository !== "string" || typeof value.default_branch !== "string" || !isNullableString(value.publish_branch) || typeof value.event_name !== "string" || typeof value.base_label !== "string" || !isNullableString(value.base_reference) || typeof value.head_label !== "string" || typeof value.head_reference !== "string" || targets === null || targets.some((target) => target === null)) return null;
+	return {
+		...value,
+		schema_version: schemaVersion,
+		targets
+	};
+}
+
+//#endregion
+//#region src/config.ts
 const compressions$1 = [
 	"raw",
 	"gzip",
@@ -38218,11 +38298,18 @@ const ratchetSchema = {
 		fail: { type: "boolean" }
 	}
 };
+const colorSchema = {
+	type: "string",
+	pattern: "^#?(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$"
+};
 const schema = {
 	type: "object",
 	additionalProperties: false,
 	properties: {
-		version: { type: "integer" },
+		version: {
+			type: "integer",
+			const: CONFIG_SCHEMA_VERSION
+		},
 		default_branch: { type: "string" },
 		comment: {
 			type: "object",
@@ -38273,6 +38360,10 @@ const schema = {
 						minItems: 1,
 						items: { enum: compressions$1 }
 					},
+					max_file_bytes: {
+						type: "integer",
+						minimum: 0
+					},
 					limits: {
 						type: "object",
 						additionalProperties: false,
@@ -38301,9 +38392,9 @@ const schema = {
 								type: "object",
 								additionalProperties: false,
 								properties: {
-									ok: { type: "string" },
-									warn: { type: "string" },
-									error: { type: "string" }
+									ok: colorSchema,
+									warn: colorSchema,
+									error: colorSchema
 								}
 							},
 							thresholds: {
@@ -38312,11 +38403,13 @@ const schema = {
 								properties: {
 									warn_above: {
 										type: "integer",
-										minimum: 0
+										minimum: 0,
+										description: "bytes"
 									},
 									error_above: {
 										type: "integer",
-										minimum: 0
+										minimum: 0,
+										description: "bytes"
 									}
 								}
 							}
@@ -38352,6 +38445,10 @@ const schema = {
 						minItems: 1,
 						items: { enum: compressions$1 }
 					},
+					max_file_bytes: {
+						type: "integer",
+						minimum: 0
+					},
 					limits: {
 						type: "object",
 						additionalProperties: false,
@@ -38380,9 +38477,9 @@ const schema = {
 								type: "object",
 								additionalProperties: false,
 								properties: {
-									ok: { type: "string" },
-									warn: { type: "string" },
-									error: { type: "string" }
+									ok: colorSchema,
+									warn: colorSchema,
+									error: colorSchema
 								}
 							},
 							thresholds: {
@@ -38391,11 +38488,13 @@ const schema = {
 								properties: {
 									warn_above: {
 										type: "integer",
-										minimum: 0
+										minimum: 0,
+										description: "bytes"
 									},
 									error_above: {
 										type: "integer",
-										minimum: 0
+										minimum: 0,
+										description: "bytes"
 									}
 								}
 							}
@@ -38421,7 +38520,7 @@ const DEFAULT_COMMENT_TEMPLATE = `{{{marker}}}
 {{#has_violations}}
 ### Violations
 {{#violations}}
-- {{label}} ({{compression}}): {{message}}
+- {{{label}}} ({{compression}}): {{message}}
 {{/violations}}
 {{/has_violations}}
 
@@ -38452,7 +38551,8 @@ function normalizeTarget(target) {
 			"raw",
 			"gzip",
 			"brotli"
-		]
+		],
+		max_file_bytes: target.max_file_bytes ?? DEFAULT_MAX_FILE_BYTES
 	};
 }
 function slugifyTargetId(value) {
@@ -38468,6 +38568,7 @@ function workspacePackageTarget(resolver, packageDir) {
 		files: include.map((pattern) => path.posix.join(distDir, pattern)),
 		exclude: resolver.exclude?.map((pattern) => path.posix.join(distDir, pattern)),
 		compressions: resolver.compressions,
+		max_file_bytes: resolver.max_file_bytes,
 		limits: resolver.limits,
 		ratchet: resolver.ratchet,
 		badge: resolver.badge
@@ -38476,8 +38577,9 @@ function workspacePackageTarget(resolver, packageDir) {
 async function expandResolvers(resolvers, workspaceRoot) {
 	const targets = [];
 	for (const resolver of resolvers) {
-		const packageJsonPaths = await (0, import_out.default)(path.posix.join(resolver.root, "*/package.json"), {
+		const packageJsonPaths = await (0, import_out.default)(path.posix.join(resolver.root, "**/package.json"), {
 			cwd: workspaceRoot,
+			ignore: ["**/node_modules/**"],
 			onlyFiles: true
 		});
 		for (const packageJsonPath of packageJsonPaths.sort()) {
@@ -38490,6 +38592,13 @@ async function expandResolvers(resolvers, workspaceRoot) {
 async function normalizeConfig(config, inputs, workspaceRoot = process.cwd()) {
 	const expandedTargets = await expandResolvers(config.resolvers ?? [], workspaceRoot);
 	const normalizedTargets = [...config.targets ?? [], ...expandedTargets].map(normalizeTarget);
+	const seen = /* @__PURE__ */ new Set();
+	const duplicates = /* @__PURE__ */ new Set();
+	for (const { id } of normalizedTargets) {
+		if (seen.has(id)) duplicates.add(id);
+		seen.add(id);
+	}
+	if (duplicates.size > 0) throw new Error(`Duplicate target IDs detected: ${[...duplicates].join(", ")}. Slugification may merge distinct names (e.g. "my-pkg" and "my.pkg" both produce "my-pkg"). Assign explicit "id" fields to disambiguate.`);
 	return {
 		defaultBranch: inputs.defaultBranch ?? config.default_branch,
 		comment: {
@@ -38546,27 +38655,31 @@ function evaluateTargets(config, currentSnapshots, baseSnapshots, touchedFilesBy
 		if (!current) throw new Error(`Missing current snapshot for target "${target.id}"`);
 		const base = baseSnapshots.find((item) => item.id === target.id);
 		const touchedFiles = touchedFilesByTarget.get(target.id) ?? [];
-		const baselineMissing = isPullRequest && publishedTargetIds !== null && !publishedTargetIds.has(target.id);
+		const baselineMissing = publishedTargetIds !== null && !publishedTargetIds.has(target.id);
 		const commentable = !isPullRequest || baselineMissing || touchedFiles.length > 0;
 		const violations = buildViolations(target, current, base);
 		const sizes = {
 			raw: {
+				enabled: true,
 				current: current.totals.raw,
 				base: base?.totals.raw ?? null,
 				delta: base?.totals.raw === void 0 ? null : current.totals.raw - base.totals.raw
 			},
 			gzip: {
+				enabled: true,
 				current: current.totals.gzip,
 				base: base?.totals.gzip ?? null,
 				delta: base?.totals.gzip === void 0 ? null : current.totals.gzip - base.totals.gzip
 			},
 			brotli: {
+				enabled: true,
 				current: current.totals.brotli,
 				base: base?.totals.brotli ?? null,
 				delta: base?.totals.brotli === void 0 ? null : current.totals.brotli - base.totals.brotli
 			}
 		};
 		for (const compression of compressions) if (!target.compressions.includes(compression)) sizes[compression] = {
+			enabled: false,
 			current: 0,
 			base: null,
 			delta: null
@@ -38600,8 +38713,7 @@ async function execGit(args) {
 async function currentHeadReference() {
 	return execGit(["rev-parse", "HEAD"]);
 }
-async function resolvePullRequestBaseReference(defaultBranch) {
-	const baseSha = import_github.context.payload.pull_request?.base?.sha;
+async function resolvePullRequestBaseReference(defaultBranch, baseSha) {
 	if (baseSha) return execGit([
 		"merge-base",
 		baseSha,
@@ -38625,6 +38737,19 @@ async function listChangedFiles(baseReference) {
 function touchedFilesForTarget(target, changedFiles) {
 	return (0, import_micromatch.default)(changedFiles, target.files, { ignore: target.exclude ?? [] }).sort();
 }
+async function isAncestorCommit(sha) {
+	try {
+		await execGit([
+			"merge-base",
+			"--is-ancestor",
+			sha,
+			"HEAD"
+		]);
+		return true;
+	} catch {
+		return false;
+	}
+}
 function createGitRevisionReader() {
 	return {
 		async listFiles(revision) {
@@ -38637,12 +38762,23 @@ function createGitRevisionReader() {
 			if (!output) return [];
 			return output.split("\n").filter(Boolean);
 		},
-		async readFile(revision, filePath) {
-			const { stdout } = await execFileAsync("git", ["show", `${revision}:${filePath}`], {
+		async readFile(revision, filePath, maxFileBytes) {
+			const objectName = `${revision}:${filePath}`;
+			const sizeText = await execGit([
+				"cat-file",
+				"-s",
+				objectName
+			]);
+			const byteLength = Number(sizeText);
+			if (!Number.isSafeInteger(byteLength) || byteLength < 0) throw new Error(`Unable to determine the byte size of "${filePath}" at "${revision}".`);
+			assertFileWithinMaxBytes(filePath, byteLength, maxFileBytes);
+			const { stdout } = await execFileAsync("git", ["show", objectName], {
 				encoding: "buffer",
-				maxBuffer: 32 * 1024 * 1024
+				maxBuffer: Math.min(maxFileBytes + 1, Number.MAX_SAFE_INTEGER)
 			});
-			return Buffer.from(stdout);
+			const content = Buffer.from(stdout);
+			assertFileWithinMaxBytes(filePath, content.byteLength, maxFileBytes);
+			return content;
 		}
 	};
 }
@@ -38654,28 +38790,33 @@ const DEFAULT_COLORS = {
 	warn: "dbab09",
 	error: "cf222e"
 };
+const HEX_COLOR_PATTERN = /^#?(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$/;
 function escapeXml(value) {
 	return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\"", "&quot;").replaceAll("'", "&apos;");
 }
 function pickCompression(_target, badge) {
 	return badge?.compression ?? "raw";
 }
+function pickBadgeColor(name, badge) {
+	const color = badge?.colors?.[name]?.trim();
+	if (color && HEX_COLOR_PATTERN.test(color)) return `#${color.replace(/^#/, "")}`;
+	return `#${DEFAULT_COLORS[name]}`;
+}
 function pickColor(target, badge) {
-	const colors = {
-		...DEFAULT_COLORS,
-		...badge?.colors
-	};
+	if (target.violations.some((violation) => violation.fail)) return pickBadgeColor("error", badge);
 	const compression = pickCompression(target, badge);
-	const current = target.sizes[compression].current;
-	if (target.violations.some((violation) => violation.fail)) return `#${colors.error.replace(/^#/, "")}`;
-	if (badge?.thresholds?.error_above !== void 0 && current >= badge.thresholds.error_above) return `#${colors.error.replace(/^#/, "")}`;
-	if (badge?.thresholds?.warn_above !== void 0 && current >= badge.thresholds.warn_above) return `#${colors.warn.replace(/^#/, "")}`;
-	return `#${colors.ok.replace(/^#/, "")}`;
+	const sizeStatus = target.sizes[compression];
+	if (!sizeStatus.enabled) return pickBadgeColor("ok", badge);
+	const current = sizeStatus.current;
+	if (badge?.thresholds?.error_above !== void 0 && current >= badge.thresholds.error_above) return pickBadgeColor("error", badge);
+	if (badge?.thresholds?.warn_above !== void 0 && current >= badge.thresholds.warn_above) return pickBadgeColor("warn", badge);
+	return pickBadgeColor("ok", badge);
 }
 function renderBadge(target, badge) {
 	const compression = pickCompression(target, badge);
 	const label = badge?.label ?? `${target.label} (${compression})`;
-	const value = `${target.sizes[compression].current.toLocaleString("en-US")} B`;
+	const sizeStatus = target.sizes[compression];
+	const value = sizeStatus.enabled ? `${sizeStatus.current.toLocaleString("en-US")} B` : "N/A";
 	const escapedLabel = escapeXml(label);
 	const escapedValue = escapeXml(value);
 	const color = pickColor(target, badge);
@@ -38762,7 +38903,7 @@ var entityMap = {
 	"`": "&#x60;",
 	"=": "&#x3D;"
 };
-function escapeHtml(string) {
+function escapeHtml$1(string) {
 	return String(string).replace(/[&<>"'`=\/]/g, function fromEntityMap(s) {
 		return entityMap[s];
 	});
@@ -39279,13 +39420,33 @@ mustache.render = function render(template, view, partials, config) {
 	if (typeof template !== "string") throw new TypeError("Invalid template! Template should be a \"string\" but \"" + typeStr(template) + "\" was given as the first argument for mustache#render(template, view, partials)");
 	return defaultWriter.render(template, view, partials, config);
 };
-mustache.escape = escapeHtml;
+mustache.escape = escapeHtml$1;
 mustache.Scanner = Scanner;
 mustache.Context = Context;
 mustache.Writer = Writer;
 
 //#endregion
+//#region src/markdown.ts
+function escapeHtml(value) {
+	return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function normalizeInlineText(value) {
+	return value.replace(/\r\n?/g, "\n").replace(/\n/g, " ");
+}
+function renderMarkdownCodeCell(value) {
+	return `<code>${escapeHtml(normalizeInlineText(value)).replace(/\|/g, "&#124;")}</code>`;
+}
+function renderMarkdownText(value) {
+	return escapeHtml(normalizeInlineText(value)).replace(/\|/g, "&#124;").replace(/`/g, "&#96;");
+}
+
+//#endregion
 //#region src/comment.ts
+const commentCompressions = [
+	"raw",
+	"gzip",
+	"brotli"
+];
 function formatBytes$1(value) {
 	if (value === null) return "n/a";
 	return `${value.toLocaleString("en-US")} B`;
@@ -39298,15 +39459,50 @@ function formatDelta(value) {
 function buildMarker(key) {
 	return `<!-- gh-build-size:${key} -->`;
 }
+function selectCommentSize(target) {
+	for (const compression of commentCompressions) {
+		const size = target.sizes[compression];
+		if (size.base !== null || size.current > 0) return {
+			compression,
+			size
+		};
+	}
+	return null;
+}
 function renderComment(summary, template, marker) {
-	const rows = summary.targets.filter((target) => target.commentable).filter((target) => target.sizes.raw.base !== null || target.sizes.raw.current > 0).map((target) => ({
-		label: `\`${target.label}\``,
-		base: formatBytes$1(target.sizes.raw.base),
-		current: formatBytes$1(target.sizes.raw.current),
-		delta: formatDelta(target.sizes.raw.delta)
-	}));
+	const rows = summary.targets.filter((target) => target.commentable).flatMap((target) => {
+		const selected = selectCommentSize(target);
+		if (!selected) return [];
+		const compressionLabel = selected.compression === "raw" ? "" : ` (${selected.compression})`;
+		return [{
+			label: `${renderMarkdownCodeCell(target.label)}${compressionLabel}`,
+			base: formatBytes$1(selected.size.base),
+			current: formatBytes$1(selected.size.current),
+			delta: formatDelta(selected.size.delta),
+			sizes: {
+				raw: {
+					enabled: target.sizes.raw.enabled,
+					base: formatBytes$1(target.sizes.raw.base),
+					current: formatBytes$1(target.sizes.raw.current),
+					delta: formatDelta(target.sizes.raw.delta)
+				},
+				gzip: {
+					enabled: target.sizes.gzip.enabled,
+					base: formatBytes$1(target.sizes.gzip.base),
+					current: formatBytes$1(target.sizes.gzip.current),
+					delta: formatDelta(target.sizes.gzip.delta)
+				},
+				brotli: {
+					enabled: target.sizes.brotli.enabled,
+					base: formatBytes$1(target.sizes.brotli.base),
+					current: formatBytes$1(target.sizes.brotli.current),
+					delta: formatDelta(target.sizes.brotli.delta)
+				}
+			}
+		}];
+	});
 	const violations = summary.targets.flatMap((target) => target.violations.map((violation) => ({
-		label: target.label,
+		label: renderMarkdownText(target.label),
 		compression: violation.compression,
 		message: violation.message
 	})));
@@ -39343,12 +39539,14 @@ function formatBytes(value) {
 	return `${value.toLocaleString("en-US")} B`;
 }
 function renderReportMarkdown(snapshot) {
-	const rows = snapshot.files.map((file) => `| \`${file.path}\` | ${formatBytes(file.sizes.raw)} | ${formatBytes(file.sizes.gzip)} | ${formatBytes(file.sizes.brotli)} |`).join("\n");
+	const rows = snapshot.files.map((file) => {
+		const path = renderMarkdownCodeCell(file.path);
+		return file.sizes ? `| ${path} | ${formatBytes(file.sizes.raw)} | ${formatBytes(file.sizes.gzip)} | ${formatBytes(file.sizes.brotli)} |` : `| ${path} | N/A | N/A | N/A |`;
+	}).join("\n");
 	return `# gh-build-size report
 
 - Repository: **${snapshot.repository}**
 - Head: \`${snapshot.head_reference}\`
-- Generated at: ${snapshot.generated_at}
 
 | File | Raw | Gzip | Brotli |
 | --- | ---: | ---: | ---: |
@@ -39358,6 +39556,9 @@ ${rows}
 
 //#endregion
 //#region src/github.ts
+const PUBLISH_BRANCH_MAX_ATTEMPTS = 3;
+const MANAGED_COMMENT_PAGE_SIZE = 100;
+const MANAGED_COMMENT_SEARCH_MAX_PAGES = 10;
 function isPermissionError(error) {
 	if (typeof error === "object" && error !== null && "status" in error && typeof error.status === "number") return [
 		401,
@@ -39366,19 +39567,54 @@ function isPermissionError(error) {
 	].includes(error.status);
 	return false;
 }
-async function findManagedComment(octokit, marker) {
+function isRefConflictError(error) {
+	if (typeof error === "object" && error !== null && "status" in error && typeof error.status === "number") return [409, 422].includes(error.status);
+	return false;
+}
+async function getManagedCommentAuthor(octokit) {
+	const response = await octokit.rest.users.getAuthenticated();
+	return {
+		id: response.data.id,
+		login: response.data.login
+	};
+}
+function isManagedCommentAuthor(user, author) {
+	if (!user) return false;
+	if (typeof user.id === "number" && user.id === author.id) return true;
+	return user.login === author.login;
+}
+async function findManagedComments(octokit, marker, author) {
 	const issueNumber = import_github.context.payload.pull_request?.number;
-	if (!issueNumber) return null;
-	const found = (await octokit.paginate(octokit.rest.issues.listComments, {
+	if (!issueNumber) return [];
+	const pages = octokit.paginate.iterator(octokit.rest.issues.listComments, {
 		...import_github.context.repo,
 		issue_number: issueNumber,
-		per_page: 100
-	})).find((comment) => comment.body?.includes(marker));
-	if (!found?.body) return null;
-	return {
-		id: found.id,
-		body: found.body
-	};
+		per_page: MANAGED_COMMENT_PAGE_SIZE
+	});
+	let searchedPages = 0;
+	for await (const page of pages) {
+		searchedPages += 1;
+		const comments = page.data.flatMap((comment) => {
+			if (!comment.body?.includes(marker)) return [];
+			if (!isManagedCommentAuthor(comment.user, author)) return [];
+			return [{
+				id: comment.id,
+				body: comment.body
+			}];
+		});
+		if (comments.length > 0) return comments;
+		if (searchedPages >= MANAGED_COMMENT_SEARCH_MAX_PAGES) {
+			import_core.warning(`gh-build-size stopped searching pull request comments after ${MANAGED_COMMENT_SEARCH_MAX_PAGES} pages without finding its marker.`);
+			return [];
+		}
+	}
+	return [];
+}
+async function deleteDuplicateManagedComments(octokit, comments) {
+	for (const comment of comments.slice(1)) await octokit.rest.issues.deleteComment({
+		...import_github.context.repo,
+		comment_id: comment.id
+	});
 }
 async function updatePullRequestComment(octokit, summary, config) {
 	const issueNumber = import_github.context.payload.pull_request?.number;
@@ -39386,7 +39622,13 @@ async function updatePullRequestComment(octokit, summary, config) {
 	const marker = buildMarker(config.comment.key);
 	const body = summary.targets.some((target) => target.commentable) ? renderComment(summary, config.comment.template, marker) : null;
 	try {
-		const action = decideCommentAction(await findManagedComment(octokit, marker), body);
+		const managedCommentAuthor = await getManagedCommentAuthor(octokit);
+		let existingComments = await findManagedComments(octokit, marker, managedCommentAuthor);
+		let action = decideCommentAction(existingComments[0] ?? null, body);
+		if (action.type === "create") {
+			existingComments = await findManagedComments(octokit, marker, managedCommentAuthor);
+			action = decideCommentAction(existingComments[0] ?? null, body);
+		}
 		if (action.type === "create") await octokit.rest.issues.createComment({
 			...import_github.context.repo,
 			issue_number: issueNumber,
@@ -39401,6 +39643,7 @@ async function updatePullRequestComment(octokit, summary, config) {
 			...import_github.context.repo,
 			comment_id: action.commentId
 		});
+		await deleteDuplicateManagedComments(octokit, existingComments);
 	} catch (error) {
 		if (isPermissionError(error)) {
 			import_core.warning("gh-build-size skipped PR comment updates because the workflow token cannot write pull request comments.");
@@ -39409,7 +39652,7 @@ async function updatePullRequestComment(octokit, summary, config) {
 		throw error;
 	}
 }
-async function fetchPublishedJson(octokit, branch, filename) {
+async function fetchPublishedJson(octokit, branch, filename, normalize) {
 	try {
 		const response = await octokit.rest.repos.getContent({
 			...import_github.context.repo,
@@ -39417,14 +39660,19 @@ async function fetchPublishedJson(octokit, branch, filename) {
 			ref: branch
 		});
 		if (!("content" in response.data) || typeof response.data.content !== "string") return null;
-		return JSON.parse(Buffer.from(response.data.content, "base64").toString("utf8"));
+		const normalized = normalize(JSON.parse(Buffer.from(response.data.content, "base64").toString("utf8")));
+		if (normalized === null) {
+			import_core.warning(`gh-build-size ignored published JSON "${filename}" on branch "${branch}" because it does not match a supported schema.`);
+			return null;
+		}
+		return normalized;
 	} catch (error) {
 		if (isPermissionError(error)) return null;
 		throw error;
 	}
 }
 async function fetchPublishedSummary(octokit, branch, summaryFilename) {
-	return fetchPublishedJson(octokit, branch, summaryFilename);
+	return fetchPublishedJson(octokit, branch, summaryFilename, normalizePublishedSummary);
 }
 async function ensureBranch(octokit, branch) {
 	try {
@@ -39441,7 +39689,6 @@ async function publishAssets(octokit, summary, filesSnapshot, targetStatuses, sn
 	if (!config.publish.enabled || !summary.publish_branch) return;
 	const branch = summary.publish_branch;
 	try {
-		const branchState = await ensureBranch(octokit, branch);
 		const treeEntries = [
 			{
 				path: path.posix.join(config.publish.directory, config.publish.summary_filename),
@@ -39479,27 +39726,36 @@ async function publishAssets(octokit, summary, filesSnapshot, targetStatuses, sn
 				content: `${JSON.stringify(snapshot, null, 2)}\n`
 			});
 		}
-		const tree = await octokit.rest.git.createTree({
-			...import_github.context.repo,
-			tree: treeEntries
-		});
-		const commit = await octokit.rest.git.createCommit({
-			...import_github.context.repo,
-			message: "Update gh-build-size assets",
-			tree: tree.data.sha,
-			parents: branchState.commitSha ? [branchState.commitSha] : []
-		});
-		if (branchState.commitSha) await octokit.rest.git.updateRef({
-			...import_github.context.repo,
-			ref: `heads/${branch}`,
-			sha: commit.data.sha,
-			force: true
-		});
-		else await octokit.rest.git.createRef({
-			...import_github.context.repo,
-			ref: `refs/heads/${branch}`,
-			sha: commit.data.sha
-		});
+		for (let attempt = 1; attempt <= PUBLISH_BRANCH_MAX_ATTEMPTS; attempt++) {
+			const branchState = await ensureBranch(octokit, branch);
+			const tree = await octokit.rest.git.createTree({
+				...import_github.context.repo,
+				tree: treeEntries
+			});
+			const commit = await octokit.rest.git.createCommit({
+				...import_github.context.repo,
+				message: "Update gh-build-size assets",
+				tree: tree.data.sha,
+				parents: branchState.commitSha ? [branchState.commitSha] : []
+			});
+			try {
+				if (branchState.commitSha) await octokit.rest.git.updateRef({
+					...import_github.context.repo,
+					ref: `heads/${branch}`,
+					sha: commit.data.sha,
+					force: false
+				});
+				else await octokit.rest.git.createRef({
+					...import_github.context.repo,
+					ref: `refs/heads/${branch}`,
+					sha: commit.data.sha
+				});
+				return;
+			} catch (error) {
+				if (!isRefConflictError(error) || attempt === PUBLISH_BRANCH_MAX_ATTEMPTS) throw error;
+				import_core.warning(`gh-build-size publish branch "${branch}" changed during publish; retrying with the latest branch tip.`);
+			}
+		}
 	} catch (error) {
 		if (isPermissionError(error)) {
 			import_core.warning(`gh-build-size skipped publish-branch updates because the workflow token cannot write branch "${branch}".`);
@@ -39507,28 +39763,6 @@ async function publishAssets(octokit, summary, filesSnapshot, targetStatuses, sn
 		}
 		throw error;
 	}
-}
-async function writeOutputFiles(outputDir, summary, filesSnapshot, targetStatuses, snapshots, config) {
-	await fs.mkdir(outputDir, { recursive: true });
-	await fs.mkdir(path.join(outputDir, "badges"), { recursive: true });
-	await fs.mkdir(path.join(outputDir, "targets"), { recursive: true });
-	const summaryPath = path.join(outputDir, "summary.json");
-	const filesPath = path.join(outputDir, "files.json");
-	const reportPath = path.join(outputDir, "report.md");
-	await fs.writeFile(summaryPath, `${JSON.stringify(summary, null, 2)}\n`);
-	await fs.writeFile(filesPath, `${JSON.stringify(filesSnapshot, null, 2)}\n`);
-	await fs.writeFile(reportPath, renderReportMarkdown(filesSnapshot));
-	for (const target of targetStatuses) {
-		const targetConfig = config.targets.find((item) => item.id === target.id);
-		const snapshot = snapshots.find((item) => item.id === target.id);
-		if (!targetConfig || !snapshot) continue;
-		await fs.writeFile(path.join(outputDir, "badges", `${target.id}.svg`), renderBadge(target, targetConfig.badge));
-		await fs.writeFile(path.join(outputDir, "targets", `${target.id}.json`), `${JSON.stringify(snapshot, null, 2)}\n`);
-	}
-	import_core.setOutput("summary-path", summaryPath);
-	import_core.setOutput("files-path", filesPath);
-	import_core.setOutput("report-path", reportPath);
-	import_core.setOutput("summary-json", JSON.stringify(summary));
 }
 
 //#endregion
@@ -39548,10 +39782,16 @@ async function filesForWorkspace(target) {
 		unique: true
 	})).sort();
 }
+async function readWorkspaceFile(filePath, maxFileBytes) {
+	assertFileWithinMaxBytes(filePath, (await fs.stat(filePath)).size, maxFileBytes);
+	const content = await fs.readFile(filePath);
+	assertFileWithinMaxBytes(filePath, content.byteLength, maxFileBytes);
+	return content;
+}
 function filesForRevision(allFiles, target) {
 	return (0, import_micromatch.default)(allFiles, target.files, { ignore: target.exclude ?? [] }).sort();
 }
-async function measureFiles(files, compressions, readFile) {
+async function measureFiles(files, compressions, maxFileBytes, readFile) {
 	const totals = {
 		raw: 0,
 		gzip: 0,
@@ -39559,7 +39799,8 @@ async function measureFiles(files, compressions, readFile) {
 	};
 	const measuredFiles = [];
 	for (const filePath of files) {
-		const content = await readFile(filePath);
+		const content = await readFile(filePath, maxFileBytes);
+		assertFileWithinMaxBytes(filePath, content.byteLength, maxFileBytes);
 		const sizes = {
 			raw: 0,
 			gzip: 0,
@@ -39582,8 +39823,11 @@ async function measureFiles(files, compressions, readFile) {
 }
 async function measureWorkspaceTargets(targets) {
 	return Promise.all(targets.map(async (target) => {
-		const measured = await measureFiles(await filesForWorkspace(target), target.compressions, (filePath) => fs.readFile(filePath));
+		const files = await filesForWorkspace(target);
+		const maxFileBytes = target.max_file_bytes ?? DEFAULT_MAX_FILE_BYTES;
+		const measured = await measureFiles(files, target.compressions, maxFileBytes, readWorkspaceFile);
 		return {
+			schema_version: PUBLISHED_SCHEMA_VERSION,
 			id: target.id,
 			label: target.label,
 			files: measured.files,
@@ -39594,14 +39838,52 @@ async function measureWorkspaceTargets(targets) {
 async function measureRevisionTargets(revision, targets, reader) {
 	const revisionFiles = await reader.listFiles(revision);
 	return Promise.all(targets.map(async (target) => {
-		const measured = await measureFiles(filesForRevision(revisionFiles, target), target.compressions, (filePath) => reader.readFile(revision, filePath));
+		const files = filesForRevision(revisionFiles, target);
+		const maxFileBytes = target.max_file_bytes ?? DEFAULT_MAX_FILE_BYTES;
+		const measured = await measureFiles(files, target.compressions, maxFileBytes, (filePath, limit) => reader.readFile(revision, filePath, limit));
 		return {
+			schema_version: PUBLISHED_SCHEMA_VERSION,
 			id: target.id,
 			label: target.label,
 			files: measured.files,
 			totals: measured.totals
 		};
 	}));
+}
+
+//#endregion
+//#region src/output.ts
+async function writeOutputFiles(outputDir, summary, filesSnapshot, targetStatuses, snapshots, config) {
+	const stagingDir = `${outputDir}.tmp`;
+	await fs.rm(stagingDir, {
+		recursive: true,
+		force: true
+	});
+	await fs.mkdir(stagingDir, { recursive: true });
+	await fs.mkdir(path.join(stagingDir, "badges"), { recursive: true });
+	await fs.mkdir(path.join(stagingDir, "targets"), { recursive: true });
+	const summaryPath = path.join(outputDir, "summary.json");
+	const filesPath = path.join(outputDir, "files.json");
+	const reportPath = path.join(outputDir, "report.md");
+	await fs.writeFile(path.join(stagingDir, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`);
+	await fs.writeFile(path.join(stagingDir, "files.json"), `${JSON.stringify(filesSnapshot, null, 2)}\n`);
+	await fs.writeFile(path.join(stagingDir, "report.md"), renderReportMarkdown(filesSnapshot));
+	for (const target of targetStatuses) {
+		const targetConfig = config.targets.find((item) => item.id === target.id);
+		const snapshot = snapshots.find((item) => item.id === target.id);
+		if (!targetConfig || !snapshot) continue;
+		await fs.writeFile(path.join(stagingDir, "badges", `${target.id}.svg`), renderBadge(target, targetConfig.badge));
+		await fs.writeFile(path.join(stagingDir, "targets", `${target.id}.json`), `${JSON.stringify(snapshot, null, 2)}\n`);
+	}
+	await fs.rm(outputDir, {
+		recursive: true,
+		force: true
+	});
+	await fs.rename(stagingDir, outputDir);
+	import_core.setOutput("summary-path", summaryPath);
+	import_core.setOutput("files-path", filesPath);
+	import_core.setOutput("report-path", reportPath);
+	import_core.setOutput("summary-json", JSON.stringify(summary));
 }
 
 //#endregion
@@ -39621,7 +39903,7 @@ function attachOutputPaths(summary, outputDir) {
 }
 function buildSummary(defaultBranch, publishBranch, baseLabel, baseReference, headLabel, headReference, targets) {
 	return {
-		generated_at: (/* @__PURE__ */ new Date()).toISOString(),
+		schema_version: PUBLISHED_SCHEMA_VERSION,
 		repository: import_github.context.payload.repository?.full_name ?? "",
 		default_branch: defaultBranch,
 		publish_branch: publishBranch,
@@ -39633,11 +39915,28 @@ function buildSummary(defaultBranch, publishBranch, baseLabel, baseReference, he
 		targets
 	};
 }
+const ALL_COMPRESSIONS = [
+	"raw",
+	"gzip",
+	"brotli"
+];
+function mergeFileSizes(existing, incoming) {
+	const merged = {};
+	for (const c of ALL_COMPRESSIONS) merged[c] = existing[c] !== 0 ? existing[c] : incoming[c];
+	return merged;
+}
 function buildFilesSnapshot(defaultBranch, publishBranch, headReference, snapshots) {
 	const files = /* @__PURE__ */ new Map();
-	for (const snapshot of snapshots) for (const file of snapshot.files) files.set(file.path, file);
+	for (const snapshot of snapshots) for (const file of snapshot.files) {
+		const existing = files.get(file.path);
+		if (existing && existing.sizes !== null && file.sizes !== null) files.set(file.path, {
+			...file,
+			sizes: mergeFileSizes(existing.sizes, file.sizes)
+		});
+		else files.set(file.path, file);
+	}
 	return {
-		generated_at: (/* @__PURE__ */ new Date()).toISOString(),
+		schema_version: PUBLISHED_SCHEMA_VERSION,
 		repository: import_github.context.payload.repository?.full_name ?? "",
 		default_branch: defaultBranch,
 		publish_branch: publishBranch,
@@ -39660,7 +39959,7 @@ async function run() {
 	let changedFiles = [];
 	let publishedTargetIds = null;
 	if (import_github.context.eventName === "pull_request") {
-		baseReference = await resolvePullRequestBaseReference(defaultBranch);
+		baseReference = await resolvePullRequestBaseReference(defaultBranch, import_github.context.payload.pull_request?.base?.sha);
 		changedFiles = await listChangedFiles(baseReference);
 		baseSnapshots = await measureRevisionTargets(baseReference, config.targets, createGitRevisionReader());
 		if (config.publish.enabled) {
@@ -39670,17 +39969,15 @@ async function run() {
 		headLabel = `#${import_github.context.payload.pull_request?.number ?? "pr"}`;
 	} else if (import_github.context.eventName === "push" && import_github.context.ref === `refs/heads/${defaultBranch}` && config.publish.enabled) {
 		const publishedSummary = await fetchPublishedSummary(octokit, config.publish.branch, path.posix.join(config.publish.directory, config.publish.summary_filename));
-		baseReference = publishedSummary?.head_reference ?? null;
-		baseSnapshots = publishedSummary?.targets.map((target) => ({
+		const cachedRef = publishedSummary?.head_reference ?? null;
+		const ancestorVerified = cachedRef !== null && await isAncestorCommit(cachedRef);
+		baseReference = ancestorVerified ? cachedRef : null;
+		if (ancestorVerified) baseSnapshots = publishedSummary?.targets.map((target) => ({
 			id: target.id,
 			label: target.label,
 			files: target.files.map((filePath) => ({
 				path: filePath,
-				sizes: {
-					raw: 0,
-					gzip: 0,
-					brotli: 0
-				}
+				sizes: null
 			})),
 			totals: {
 				raw: target.sizes.raw.current,
@@ -39688,6 +39985,7 @@ async function run() {
 				brotli: target.sizes.brotli.current
 			}
 		})) ?? [];
+		publishedTargetIds = new Set(publishedSummary?.targets.map((target) => target.id) ?? []);
 	}
 	const touchedFilesByTarget = new Map(config.targets.map((target) => [target.id, touchedFilesForTarget(target, changedFiles)]).filter(([, touchedFiles]) => touchedFiles.length > 0));
 	const evaluatedTargets = evaluateTargets(config, currentSnapshots, baseSnapshots, touchedFilesByTarget, publishedTargetIds, import_github.context.eventName === "pull_request");

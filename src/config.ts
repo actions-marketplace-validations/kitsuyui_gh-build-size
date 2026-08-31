@@ -4,7 +4,8 @@ import * as core from '@actions/core'
 import Ajv from 'ajv'
 import fg from 'fast-glob'
 import YAML from 'yaml'
-
+import { DEFAULT_MAX_FILE_BYTES } from './limits'
+import { CONFIG_SCHEMA_VERSION } from './schema'
 import type {
   ActionConfig,
   ActionInputs,
@@ -34,11 +35,16 @@ const ratchetSchema = {
   },
 }
 
+const colorSchema = {
+  type: 'string',
+  pattern: '^#?(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$',
+}
+
 const schema = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    version: { type: 'integer' },
+    version: { type: 'integer', const: CONFIG_SCHEMA_VERSION },
     default_branch: { type: 'string' },
     comment: {
       type: 'object',
@@ -86,6 +92,7 @@ const schema = {
             minItems: 1,
             items: { enum: compressions },
           },
+          max_file_bytes: { type: 'integer', minimum: 0 },
           limits: {
             type: 'object',
             additionalProperties: false,
@@ -114,17 +121,25 @@ const schema = {
                 type: 'object',
                 additionalProperties: false,
                 properties: {
-                  ok: { type: 'string' },
-                  warn: { type: 'string' },
-                  error: { type: 'string' },
+                  ok: colorSchema,
+                  warn: colorSchema,
+                  error: colorSchema,
                 },
               },
               thresholds: {
                 type: 'object',
                 additionalProperties: false,
                 properties: {
-                  warn_above: { type: 'integer', minimum: 0 },
-                  error_above: { type: 'integer', minimum: 0 },
+                  warn_above: {
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'bytes',
+                  },
+                  error_above: {
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'bytes',
+                  },
                 },
               },
             },
@@ -156,6 +171,7 @@ const schema = {
             minItems: 1,
             items: { enum: compressions },
           },
+          max_file_bytes: { type: 'integer', minimum: 0 },
           limits: {
             type: 'object',
             additionalProperties: false,
@@ -184,17 +200,25 @@ const schema = {
                 type: 'object',
                 additionalProperties: false,
                 properties: {
-                  ok: { type: 'string' },
-                  warn: { type: 'string' },
-                  error: { type: 'string' },
+                  ok: colorSchema,
+                  warn: colorSchema,
+                  error: colorSchema,
                 },
               },
               thresholds: {
                 type: 'object',
                 additionalProperties: false,
                 properties: {
-                  warn_above: { type: 'integer', minimum: 0 },
-                  error_above: { type: 'integer', minimum: 0 },
+                  warn_above: {
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'bytes',
+                  },
+                  error_above: {
+                    type: 'integer',
+                    minimum: 0,
+                    description: 'bytes',
+                  },
                 },
               },
             },
@@ -222,7 +246,7 @@ export const DEFAULT_COMMENT_TEMPLATE = `{{{marker}}}
 {{#has_violations}}
 ### Violations
 {{#violations}}
-- {{label}} ({{compression}}): {{message}}
+- {{{label}}} ({{compression}}): {{message}}
 {{/violations}}
 {{/has_violations}}
 
@@ -256,13 +280,16 @@ export async function loadConfig(configPath: string): Promise<ActionConfig> {
   return parsed as ActionConfig
 }
 
-function normalizeTarget(
-  target: TargetConfig,
-): TargetConfig & { label: string; compressions: Compression[] } {
+function normalizeTarget(target: TargetConfig): TargetConfig & {
+  label: string
+  compressions: Compression[]
+  max_file_bytes: number
+} {
   return {
     ...target,
     label: target.label ?? target.id,
     compressions: target.compressions ?? ['raw', 'gzip', 'brotli'],
+    max_file_bytes: target.max_file_bytes ?? DEFAULT_MAX_FILE_BYTES,
   }
 }
 
@@ -292,6 +319,7 @@ function workspacePackageTarget(
       path.posix.join(distDir, pattern),
     ),
     compressions: resolver.compressions,
+    max_file_bytes: resolver.max_file_bytes,
     limits: resolver.limits,
     ratchet: resolver.ratchet,
     badge: resolver.badge,
@@ -306,9 +334,10 @@ async function expandResolvers(
 
   for (const resolver of resolvers) {
     const packageJsonPaths = await fg(
-      path.posix.join(resolver.root, '*/package.json'),
+      path.posix.join(resolver.root, '**/package.json'),
       {
         cwd: workspaceRoot,
+        ignore: ['**/node_modules/**'],
         onlyFiles: true,
       },
     )
@@ -334,6 +363,20 @@ export async function normalizeConfig(
   const normalizedTargets = [...(config.targets ?? []), ...expandedTargets].map(
     normalizeTarget,
   )
+
+  const seen = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const { id } of normalizedTargets) {
+    if (seen.has(id)) duplicates.add(id)
+    seen.add(id)
+  }
+  if (duplicates.size > 0) {
+    throw new Error(
+      `Duplicate target IDs detected: ${[...duplicates].join(', ')}. ` +
+        'Slugification may merge distinct names (e.g. "my-pkg" and "my.pkg" both produce "my-pkg"). ' +
+        'Assign explicit "id" fields to disambiguate.',
+    )
+  }
 
   return {
     defaultBranch: inputs.defaultBranch ?? config.default_branch,

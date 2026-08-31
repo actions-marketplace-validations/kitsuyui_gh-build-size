@@ -11,7 +11,9 @@ export interface RatchetConfig {
 }
 
 export interface BadgeThresholds {
+  /** Warn color threshold in bytes. */
   warn_above?: number
+  /** Error color threshold in bytes. */
   error_above?: number
 }
 
@@ -34,6 +36,7 @@ export interface TargetConfig {
   files: string[]
   exclude?: string[]
   compressions?: Compression[]
+  max_file_bytes?: number
   limits?: Partial<Record<Compression, ThresholdConfig>>
   ratchet?: Partial<Record<Compression, RatchetConfig>>
   badge?: BadgeConfig
@@ -46,6 +49,7 @@ export interface WorkspacePackagesResolverConfig {
   include?: string[]
   exclude?: string[]
   compressions?: Compression[]
+  max_file_bytes?: number
   limits?: Partial<Record<Compression, ThresholdConfig>>
   ratchet?: Partial<Record<Compression, RatchetConfig>>
   badge?: BadgeConfig
@@ -89,10 +93,12 @@ export interface ActionInputs {
 
 export interface FileSnapshot {
   path: string
-  sizes: Record<Compression, number>
+  // null when per-file sizes are unavailable (e.g. reconstructed from a published summary)
+  sizes: Record<Compression, number> | null
 }
 
 export interface TargetSnapshot {
+  schema_version: number
   id: string
   label: string
   files: FileSnapshot[]
@@ -100,7 +106,8 @@ export interface TargetSnapshot {
 }
 
 export interface FilesSnapshot {
-  generated_at: string
+  schema_version: number
+  generated_at?: string
   repository: string
   default_branch: string
   publish_branch: string | null
@@ -117,6 +124,8 @@ export interface SizeViolation {
 }
 
 export interface SizeValueStatus {
+  // false = this compression was not configured for this target (not a measurement of 0 bytes)
+  enabled: boolean
   current: number
   base: number | null
   delta: number | null
@@ -136,7 +145,8 @@ export interface TargetStatus {
 }
 
 export interface SummaryStatus {
-  generated_at: string
+  schema_version: number
+  generated_at?: string
   repository: string
   default_branch: string
   publish_branch: string | null
@@ -156,6 +166,7 @@ export interface NormalizedConfig {
     TargetConfig & {
       label: string
       compressions: Compression[]
+      max_file_bytes: number
     }
   >
 }

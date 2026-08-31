@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import * as github from '@actions/github'
 import micromatch from 'micromatch'
 
+import { assertFileWithinMaxBytes } from './limits'
 import type { RevisionReader } from './measure'
 import type { TargetConfig } from './types'
 
@@ -21,8 +21,8 @@ export async function currentHeadReference(): Promise<string> {
 
 export async function resolvePullRequestBaseReference(
   defaultBranch: string,
+  baseSha: string | undefined,
 ): Promise<string> {
-  const baseSha = github.context.payload.pull_request?.base?.sha
   if (baseSha) {
     return execGit(['merge-base', baseSha, 'HEAD'])
   }
@@ -52,6 +52,15 @@ export function touchedFilesForTarget(
   }).sort()
 }
 
+export async function isAncestorCommit(sha: string): Promise<boolean> {
+  try {
+    await execGit(['merge-base', '--is-ancestor', sha, 'HEAD'])
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function createGitRevisionReader(): RevisionReader {
   return {
     async listFiles(revision: string): Promise<string[]> {
@@ -61,16 +70,27 @@ export function createGitRevisionReader(): RevisionReader {
       }
       return output.split('\n').filter(Boolean)
     },
-    async readFile(revision: string, filePath: string): Promise<Buffer> {
-      const { stdout } = await execFileAsync(
-        'git',
-        ['show', `${revision}:${filePath}`],
-        {
-          encoding: 'buffer',
-          maxBuffer: 32 * 1024 * 1024,
-        },
-      )
-      return Buffer.from(stdout)
+    async readFile(
+      revision: string,
+      filePath: string,
+      maxFileBytes: number,
+    ): Promise<Buffer> {
+      const objectName = `${revision}:${filePath}`
+      const sizeText = await execGit(['cat-file', '-s', objectName])
+      const byteLength = Number(sizeText)
+      if (!Number.isSafeInteger(byteLength) || byteLength < 0) {
+        throw new Error(
+          `Unable to determine the byte size of "${filePath}" at "${revision}".`,
+        )
+      }
+      assertFileWithinMaxBytes(filePath, byteLength, maxFileBytes)
+      const { stdout } = await execFileAsync('git', ['show', objectName], {
+        encoding: 'buffer',
+        maxBuffer: Math.min(maxFileBytes + 1, Number.MAX_SAFE_INTEGER),
+      })
+      const content = Buffer.from(stdout)
+      assertFileWithinMaxBytes(filePath, content.byteLength, maxFileBytes)
+      return content
     },
   }
 }

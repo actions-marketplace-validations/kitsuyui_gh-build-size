@@ -6,6 +6,10 @@ const DEFAULT_COLORS = {
   error: 'cf222e',
 } as const
 
+const HEX_COLOR_PATTERN = /^#?(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$/
+
+type BadgeColorName = keyof typeof DEFAULT_COLORS
+
 function escapeXml(value: string): string {
   return value
     .replaceAll('&', '&amp;')
@@ -19,35 +23,46 @@ function pickCompression(_target: TargetStatus, badge?: BadgeConfig) {
   return badge?.compression ?? 'raw'
 }
 
+function pickBadgeColor(name: BadgeColorName, badge?: BadgeConfig): string {
+  const color = badge?.colors?.[name]?.trim()
+  if (color && HEX_COLOR_PATTERN.test(color)) {
+    return `#${color.replace(/^#/, '')}`
+  }
+  return `#${DEFAULT_COLORS[name]}`
+}
+
 function pickColor(target: TargetStatus, badge?: BadgeConfig): string {
-  const colors = {
-    ...DEFAULT_COLORS,
-    ...badge?.colors,
+  if (target.violations.some((violation) => violation.fail)) {
+    return pickBadgeColor('error', badge)
   }
   const compression = pickCompression(target, badge)
-  const current = target.sizes[compression].current
-  if (target.violations.some((violation) => violation.fail)) {
-    return `#${colors.error.replace(/^#/, '')}`
+  const sizeStatus = target.sizes[compression]
+  if (!sizeStatus.enabled) {
+    return pickBadgeColor('ok', badge)
   }
+  const current = sizeStatus.current
   if (
     badge?.thresholds?.error_above !== undefined &&
     current >= badge.thresholds.error_above
   ) {
-    return `#${colors.error.replace(/^#/, '')}`
+    return pickBadgeColor('error', badge)
   }
   if (
     badge?.thresholds?.warn_above !== undefined &&
     current >= badge.thresholds.warn_above
   ) {
-    return `#${colors.warn.replace(/^#/, '')}`
+    return pickBadgeColor('warn', badge)
   }
-  return `#${colors.ok.replace(/^#/, '')}`
+  return pickBadgeColor('ok', badge)
 }
 
 export function renderBadge(target: TargetStatus, badge?: BadgeConfig): string {
   const compression = pickCompression(target, badge)
   const label = badge?.label ?? `${target.label} (${compression})`
-  const value = `${target.sizes[compression].current.toLocaleString('en-US')} B`
+  const sizeStatus = target.sizes[compression]
+  const value = sizeStatus.enabled
+    ? `${sizeStatus.current.toLocaleString('en-US')} B`
+    : 'N/A'
   const escapedLabel = escapeXml(label)
   const escapedValue = escapeXml(value)
   const color = pickColor(target, badge)

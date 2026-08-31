@@ -37,6 +37,7 @@ describe('measureWorkspaceTargets', () => {
           compressions: ['raw', 'gzip', 'brotli'],
         },
       ])
+      expect(snapshots[0]?.schema_version).toBe(1)
       expect(snapshots[0]?.files).toEqual([
         {
           path: 'dist/app.js',
@@ -50,6 +51,31 @@ describe('measureWorkspaceTargets', () => {
       expect(snapshots[0]?.totals.raw).toBeGreaterThan(0)
       expect(snapshots[0]?.totals.gzip).toBeGreaterThan(0)
       expect(snapshots[0]?.totals.brotli).toBeGreaterThan(0)
+    } finally {
+      process.chdir(previousCwd)
+    }
+  })
+
+  test('rejects workspace files that exceed max_file_bytes', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gh-build-size-'))
+    tempDirs.push(dir)
+    await fs.mkdir(path.join(dir, 'dist'), { recursive: true })
+    await fs.writeFile(path.join(dir, 'dist', 'app.js'), 'abcd')
+    const previousCwd = process.cwd()
+    process.chdir(dir)
+
+    try {
+      await expect(
+        measureWorkspaceTargets([
+          {
+            id: 'web',
+            label: 'web',
+            files: ['dist/**/*.js'],
+            compressions: ['raw'],
+            max_file_bytes: 3,
+          },
+        ]),
+      ).rejects.toThrow('exceeds max_file_bytes')
     } finally {
       process.chdir(previousCwd)
     }

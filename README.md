@@ -93,6 +93,19 @@ That setup gives you:
 - a failing workflow if gzip size goes above `180000` bytes
 - a published badge and report on `gh-build-size-assets`
 
+## Action inputs
+
+The action accepts these workflow inputs:
+
+| Input | Required | Default | Description |
+| --- | --- | --- | --- |
+| `github-token` | Yes | | GitHub token used for pull request comments and branch publishing |
+| `config-path` | No | `.github/gh-build-size.yml` | Path to the gh-build-size YAML or JSON config file |
+| `default-branch` | No | Repository default branch, otherwise `main` | Override the repository default branch |
+| `publish-branch` | No | Configured `publish.branch`, otherwise `gh-build-size` | Override the publish branch configured in the file |
+| `comment-key` | No | Configured `comment.key`, otherwise `default` | Override the HTML marker key used for idempotent pull request comments |
+| `output-dir` | No | `.gh-build-size` | Directory used to write generated summary, file snapshot, report, target JSON, and badges |
+
 ## How it behaves
 
 On pull requests:
@@ -111,6 +124,10 @@ the run as an initial measurement and can comment on the pull request.
 
 ## Configuration model
 
+The configuration `version` field is currently `1`. Future incompatible
+configuration changes can use that field for explicit migration or rejection
+instead of silently interpreting unknown versions as the current schema.
+
 Each target represents one reported unit such as a bundle, package, or artifact
 group.
 
@@ -119,9 +136,11 @@ Useful target fields:
 - `files`: glob patterns to include in the target
 - `exclude`: files to ignore from that target
 - `compressions`: any of `raw`, `gzip`, `brotli`
-- `limits`: absolute size thresholds
+- `max_file_bytes`: maximum bytes to read from each matched file (default: `67108864`)
+- `limits`: absolute size thresholds (`max_bytes` is in bytes)
 - `ratchet`: relative rules such as `no_increase`
-- `badge`: how to render the published SVG badge
+- `badge`: how to render the published SVG badge; `badge.thresholds.warn_above`
+  and `badge.thresholds.error_above` are in bytes, matching `limits.max_bytes`
 
 The durable record is file-level data. Pull request comments, target summaries,
 and badges are views generated from those measured file snapshots.
@@ -168,6 +187,36 @@ branch:
 `summary.json` is the compact view for quick inspection. `files.json` and
 `targets/<target>.json` preserve measured file names plus size data so later
 tools can regroup or re-render the snapshot without rerunning an old build.
+Each JSON file includes `schema_version` so future readers can reject or migrate
+older published data intentionally.
+
+## Action outputs
+
+The action sets these step outputs after it runs:
+
+| Output | Type | Description |
+| --- | --- | --- |
+| `summary-path` | `string` | Path to the generated summary JSON file |
+| `summary-json` | `string` | The generated summary JSON (serialised) |
+| `files-path` | `string` | Path to the generated files snapshot JSON |
+| `report-path` | `string` | Path to the generated report Markdown |
+| `violation-count` | `string` | Number of target/compression pairs that violated a failing condition |
+| `has-violations` | `string` | `"true"` if any failing condition was violated, `"false"` otherwise |
+| `publish-branch` | `string` | The publish branch used for generated assets (`""` when publishing is disabled) |
+
+Example — upload the report as an artifact:
+
+```yaml
+- uses: kitsuyui/gh-build-size@v0
+  id: size
+  with:
+    github-token: ${{ secrets.GITHUB_TOKEN }}
+
+- uses: actions/upload-artifact@v4
+  with:
+    name: build-size-report
+    path: ${{ steps.size.outputs.report-path }}
+```
 
 ## Requirements
 
@@ -197,3 +246,30 @@ This repository also includes a small standard CI set:
 - `.github/workflows/octocov.yml`: publish coverage and code-to-test ratio with
   `octocov`
 - `.github/workflows/spellcheck.yml`: run `typos` on pull requests
+
+## Development
+
+This repository uses [lefthook](https://github.com/evilmartians/lefthook) to
+run the same checks locally that CI runs in the cloud, giving you faster
+feedback before pushing.
+
+### Setup
+
+```sh
+lefthook install
+```
+
+### Hooks
+
+**pre-commit** runs:
+
+- `bun run lint` — Biome static analysis and formatting check
+
+**pre-push** runs:
+
+- `bun run lint` — Biome static analysis and formatting check
+- `bun run test` — Vitest unit tests with coverage
+
+CI still runs the full suite (lint, test, and build) on every pull request and
+push to `main`. The local hooks bring that feedback earlier so you catch issues
+before they reach CI.
